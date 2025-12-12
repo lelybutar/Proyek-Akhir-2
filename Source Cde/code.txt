@@ -1,0 +1,232 @@
+// ====== Konfigurasi Blynk ======
+#define BLYNK_TEMPLATE_ID "TMPL6lUjwJtMC"
+#define BLYNK_TEMPLATE_NAME "IoT Weather Data Collector"
+#define BLYNK_AUTH_TOKEN "F8yg5SREwbQ9vgmtPUfAP4qeHlQimPxx" // Token autentikasi Blynk
+
+// ====== Library yang Digunakan ======
+#include <Wire.h>
+#include <WiFi.h>
+#include <WiFiClient.h>
+#include <HTTPClient.h>
+#include <BlynkSimpleEsp32.h>
+#include <DHT.h>
+#include <BH1750.h>
+
+// ====== WiFi & Blynk Credentials ======
+char ssid[] = "NF";        
+char pass[] = "lelybb15026"; 
+char auth[] = BLYNK_AUTH_TOKEN; // Token Blynk
+
+// ====== URL Google Sheets (melalui Google Apps Script) ======
+const char* sheetUrl = "https://script.google.com/macros/s/AKfycbx04Yi3tKTWvlehlTBrdB8EhFwM6MS5XdP5Em5sbmfUpEAgFx5EOA5BLEB9SdoNZ3AQCQ/exec";
+
+// ====== Konfigurasi Sensor ======
+#define DHTPIN 4             // Pin data sensor DHT22
+#define DHTTYPE DHT22        // Tipe sensor DHT
+DHT dht(DHTPIN, DHTTYPE);    // Inisialisasi objek DHT
+
+#define ANEMOMETER_PIN 14    // Pin sensor anemometer (kecepatan angin)
+#define TIPPING_BUCKET_PIN 26 // Pin sensor tipping bucket (curah hujan)
+
+BH1750 lightMeter;           // Objek sensor cahaya BH1750
+
+// ====== Variabel Anemometer ======
+volatile byte rpmCount = 0;         // Hitungan pulsa per interval
+float rotasiPerDetik = 0;           // Rotasi per detik (RPS)
+float kecepatanAngin = 0;           // Kecepatan angin (m/s)
+
+// ====== Variabel Tipping Bucket ======
+volatile boolean tippingFlag = false; // Flag tipping untuk interrupt
+long int jumlahTip = 0;              // Jumlah tipping yang terjadi
+long int lastJumlahTip = 0;          // Jumlah tipping sebelumnya
+float curahHujan = 0.0;              // Curah hujan dalam mm
+const float mmPerTip = 0.70;         // Nilai mm per tipping
+
+// ====== Flag Switch Sensor dari Blynk ======
+bool humiditySensorOn = false;
+bool anemometerOn = false;
+bool tippingBucketOn = true;
+bool lightSensorOn = false;
+
+BlynkTimer timer; // Objek timer Blynk
+
+// ====== Interrupt Service Routines (ISR) ======
+void IRAM_ATTR onTippingBucket() {
+  tippingFlag = true; // Aktif jika tipping terdeteksi
+}
+
+void IRAM_ATTR onAnemometerPulse() {
+  rpmCount++; // Tambah 1 setiap ada pulsa dari anemometer
+}
+
+// ====== Fungsi Kirim Data ke Google Sheets ======
+void sendToGoogleSheet(float temperature, float humidity, float windSpeed, float rotasi,
+                       long tip, float rainfall, float lightLevel) {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+
+    // Bangun URL dengan parameter
+    String url = String(sheetUrl) +
+                 "?suhu=" + temperature +
+                 "&kelembaban=" + humidity +
+                 "&kecepatan_angin=" + windSpeed +
+                 "&rotasi=" + rotasi +
+                 "&tip=" + tip +
+                 "&curah_hujan=" + rainfall +
+                 "&cahaya=" + lightLevel;
+
+    http.begin(url);
+    int httpCode = http.GET(); // Kirim request GET
+
+    if (httpCode > 0) {
+      Serial.println("[Google Sheet] Kirim berhasil: " + http.getString());
+    } else {
+      Serial.println("[Google Sheet] Gagal kirim data");
+    }
+
+    http.end();
+  } else {
+    Serial.println("[Google Sheet] WiFi tidak terhubung");
+  }
+}
+
+// ====== Fungsi Baca & Kirim Data dari DHT22 ======
+void sendDHT22Data() {
+  if (humiditySensorOn) {
+    float humidity = dht.readHumidity();
+    float temperature = dht.readTemperature();
+
+    if (!isnan(humidity) && !isnan(temperature)) {
+      Serial.printf("Suhu: %.2f°C, Kelembapan: %.2f%%\n", temperature, humidity);
+      Blynk.virtualWrite(V1, temperature);
+      Blynk.virtualWrite(V0, humidity);
+
+      float lux = lightMeter.readLightLevel(); // Baca cahaya
+
+      // Kirim ke Google Sheets
+      sendToGoogleSheet(temperature, humidity, kecepatanAngin, rotasiPerDetik,
+                        jumlahTip, curahHujan, lux);
+    } else {
+      Serial.println("Gagal membaca dari sensor DHT22!");
+    }
+  } else {
+    Serial.println("DHT22 dimatikan.");
+  }
+}
+
+// ====== Fungsi Baca & Kirim Data dari Anemometer ======
+void sendAnemometerData() {
+  if (anemometerOn) {
+    detachInterrupt(digitalPinToInterrupt(ANEMOMETER_PIN));
+    rotasiPerDetik = (float)rpmCount / 3.0; // Contoh pengukuran per 3 detik
+    kecepatanAngin = (rotasiPerDetik * 2.4) / 3.6; // Konversi ke m/s
+    rpmCount = 0;
+    attachInterrupt(digitalPinToInterrupt(ANEMOMETER_PIN), onAnemometerPulse, FALLING);
+
+    Serial.printf("Rotasi/detik: %.2f, Kecepatan Angin: %.2f m/s\n", rotasiPerDetik, kecepatanAngin);
+    Blynk.virtualWrite(V2, rotasiPerDetik);
+    Blynk.virtualWrite(V3, kecepatanAngin);
+  } else {
+    Serial.println("Anemometer dimatikan.");
+    Blynk.virtualWrite(V2, 0);
+    Blynk.virtualWrite(V3, 0);
+  }
+}
+
+// ====== Fungsi Baca & Kirim Data dari Tipping Bucket ======
+void sendTippingBucketData() {
+  if (tippingBucketOn) {
+    if (tippingFlag) {
+      jumlahTip++;
+      tippingFlag = false;
+      curahHujan = jumlahTip * mmPerTip;
+    }
+
+    if (jumlahTip != lastJumlahTip) {
+      Serial.printf("Jumlah Tip: %ld | Curah Hujan: %.2f mm\n", jumlahTip, curahHujan);
+      Blynk.virtualWrite(V4, jumlahTip);
+      Blynk.virtualWrite(V5, curahHujan);
+      lastJumlahTip = jumlahTip;
+    }
+  } else {
+    Serial.println("Tipping Bucket dimatikan.");
+    Blynk.virtualWrite(V4, 0);
+    Blynk.virtualWrite(V5, 0);
+  }
+}
+
+// ====== Fungsi Baca & Kirim Data dari Sensor Cahaya BH1750 ======
+void sendLightData() {
+  if (lightSensorOn) {
+    float lux = lightMeter.readLightLevel();
+    Serial.printf("Cahaya: %.2f lux\n", lux);
+    Blynk.virtualWrite(V6, lux);
+  } else {
+    Serial.println("Sensor BH1750 dimatikan.");
+  }
+}
+
+// ====== Fungsi Handle Switch dari Aplikasi Blynk ======
+BLYNK_WRITE(V7) {
+  humiditySensorOn = param.asInt();
+  Serial.printf("Humidity Sensor On: %d\n", humiditySensorOn);
+}
+
+BLYNK_WRITE(V8) {
+  lightSensorOn = param.asInt();
+  Serial.printf("Light Sensor BH1750 On: %d\n", lightSensorOn);
+}
+
+BLYNK_WRITE(V9) {
+  anemometerOn = param.asInt();
+  Serial.printf("Anemometer On: %d\n", anemometerOn);
+}
+
+BLYNK_WRITE(V10) {
+  tippingBucketOn = param.asInt();
+  Serial.printf("Tipping Bucket On: %d\n", tippingBucketOn);
+}
+
+// ====== Fungsi Saat Terhubung ke Blynk ======
+BLYNK_CONNECTED() {
+  // Sinkronkan nilai switch agar sesuai dengan status aplikasi
+  Blynk.syncVirtual(V7);
+  Blynk.syncVirtual(V8);
+  Blynk.syncVirtual(V9);
+  Blynk.syncVirtual(V10);
+}
+
+// ====== Fungsi Setup ======
+void setup() {
+  Serial.begin(115200);
+  Wire.begin();      // Inisialisasi I2C
+  dht.begin();       // Inisialisasi sensor DHT22
+
+  if (lightMeter.begin()) {
+    Serial.println("Sensor BH1750 berhasil ditemukan!");
+  } else {
+    Serial.println("Gagal menemukan sensor BH1750. Cek wiring!");
+    while (1); // Berhenti di sini jika sensor tidak ditemukan
+  }
+
+  pinMode(ANEMOMETER_PIN, INPUT_PULLUP);
+  pinMode(TIPPING_BUCKET_PIN, INPUT_PULLUP);
+
+  // Pasang interrupt
+  attachInterrupt(digitalPinToInterrupt(ANEMOMETER_PIN), onAnemometerPulse, FALLING);
+  attachInterrupt(digitalPinToInterrupt(TIPPING_BUCKET_PIN), onTippingBucket, FALLING);
+
+  Blynk.begin(auth, ssid, pass); // Mulai koneksi Blynk
+
+  // Atur interval pengiriman data setiap 5 detik
+  timer.setInterval(60000L, sendDHT22Data);
+  timer.setInterval(60000L, sendAnemometerData);
+  timer.setInterval(60000L, sendTippingBucketData);
+  timer.setInterval(60000L, sendLightData);
+}
+
+// ====== Fungsi Loop ======
+void loop() {
+  Blynk.run();  // Jalankan layanan Blynk
+  timer.run();  // Jalankan semua fungsi timer
+}
